@@ -115,7 +115,7 @@ impl GpuMonitor {
 
         let seat = std::env::var("XDG_SEAT").unwrap_or_else(|_| String::from("seat0"));
         let seat_clone = seat.clone();
-        let gpus = spawn_blocking(move || all_gpus(seat)).await.ok()?.ok()?;
+        let mut gpus = spawn_blocking(move || all_gpus(seat)).await.ok()?.ok()?;
 
         let monitor = AsyncFd::new(WrappedSocket(
             udev::MonitorBuilder::new()
@@ -130,6 +130,12 @@ impl GpuMonitor {
         let primary_gpu = gpus
             .iter()
             .find_map(|gpu| gpu.primary.then(|| gpu.path.clone()))?;
+
+        // The primary GPU is never reported, so do not wake up to poll it.
+        gpus.retain(|gpu| !gpu.primary);
+        if gpus.is_empty() {
+            return None;
+        }
 
         Some(GpuMonitor {
             primary_gpu,
@@ -460,13 +466,19 @@ async fn start_listening(
             None => State::Finished,
         },
         State::Waiting(mut monitor, mut trigger) => {
-            let select_all = futures::future::select_all(
-                monitor
-                    .gpus
-                    .iter_mut()
-                    .map(|gpu| Box::pin(gpu.interval.tick())),
-            )
-            .map(|(_, i, _)| i);
+            // Unplugging can leave the list empty, which select_all does not accept.
+            let ticks: Vec<_> = monitor
+                .gpus
+                .iter_mut()
+                .map(|gpu| Box::pin(gpu.interval.tick()))
+                .collect();
+            let next_tick = async {
+                if ticks.is_empty() {
+                    std::future::pending().await
+                } else {
+                    futures::future::select_all(ticks).map(|(_, i, _)| i).await
+                }
+            };
 
             tokio::select! {
                 guard = monitor.monitor.readable() => {
@@ -545,7 +557,7 @@ async fn start_listening(
                         return State::Finished;
                     }
                 }
-                i = select_all => {
+                i = next_tick => {
                     let gpu = &mut monitor.gpus[i];
                     if gpu.path == monitor.primary_gpu {
                         return State::Waiting(monitor, trigger);
