@@ -92,3 +92,7 @@ cosmic-client-toolkit = { git = "https://github.com/pop-os/cosmic-protocols//", 
 # cosmic-dbus-networkmanager = { path = "../dbus-settings-bindings/networkmanager" }
 # upower_dbus = { path = "../dbus-settings-bindings/upower" }
 # nm-secret-agent-manager = { path = "../dbus-settings-bindings/nm-secret-agent-manager" }
+
+# Fixed version of 1.7.0, whose threads can get stuck and keep waking up
+[patch.crates-io]
+blocking = { git = "https://github.com/benterova/blocking", rev = "879a04b9709a5347dd528cf2d51caab6dcbfd24a" }
