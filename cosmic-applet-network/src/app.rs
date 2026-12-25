@@ -3,6 +3,10 @@ use nmrs::{
     ActiveConnection, ActiveConnectionState, ConnectByUuidConfig, ConnectType, ConnectivityState,
     EapOptions, NetworkEvent, NetworkManager as NmrsManager, NetworkSnapshot, WifiSecurity,
     agent::{SecretAgent, SecretAgentCapabilities, SecretRequest, SecretResponder, SecretSetting},
+    raw::{
+        zbus,
+        zvariant::{OwnedObjectPath, OwnedValue},
+    },
 };
 use rustc_hash::FxHashSet;
 use secure_string::SecureString;
@@ -12,7 +16,10 @@ use std::{
     fmt,
     str::FromStr,
     sync::{Arc, LazyLock},
+    time::Duration,
 };
+
+use tokio::sync::OnceCell;
 
 use cosmic::{
     Element, Task, app,
@@ -36,7 +43,7 @@ use cosmic::{
 };
 
 use futures::{
-    StreamExt,
+    FutureExt, Stream, StreamExt,
     channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
     lock::Mutex as AsyncMutex,
 };
@@ -73,6 +80,9 @@ impl From<NewConnectionState> for AccessPoint {
 pub static SECURE_INPUT_WIFI: LazyLock<Id> = LazyLock::new(Id::unique);
 
 const MAX_LIST_HEIGHT: f32 = 300.0;
+
+/// How long to gather events before acting on them. A scan reports every access point on its own.
+const EVENT_SETTLE_TIME: Duration = Duration::from_millis(300);
 
 type Uuid = Arc<str>;
 type Ssid = Arc<str>;
@@ -247,6 +257,8 @@ pub struct AppletSnapshot {
     pub known_vpns: IndexMap<Uuid, ConnectionSettings>,
     pub ssid_to_uuid: BTreeMap<Box<str>, Box<str>>,
     pub captive_portal_url: Option<String>,
+    /// The Wi-Fi device whose signal strength the panel icon shows.
+    pub active_wifi_device: Option<OwnedObjectPath>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -333,6 +345,7 @@ struct CosmicNetworkApplet {
     token_tx: Option<calloop::channel::Sender<TokenRequest>>,
     secret_agent_reregister_tx: Option<UnboundedSender<()>>,
     failed_known_ssids: FxHashSet<Arc<str>>,
+    active_wifi_device: Option<OwnedObjectPath>,
 
     /// When defined, displays connections for the specific device.
     active_device: Option<Arc<DeviceInfo>>,
@@ -611,19 +624,107 @@ fn network_events_task() -> Task<Message> {
             }
         };
 
-        while let Some(event) = events.next().await {
-            match event {
-                Ok(event) => {
-                    let _ = emitter.emit(Message::NetworkEvent(event)).await;
-                }
-                Err(e) => {
-                    let _ = emitter
-                        .emit(Message::Error(format!("network event: {e}")))
-                        .await;
-                }
+        while let Some((changes, errors)) = next_changes(&mut events).await {
+            for e in errors {
+                let _ = emitter
+                    .emit(Message::Error(format!("network event: {e}")))
+                    .await;
+            }
+            if changes != NetworkChanges::default() {
+                let _ = emitter.emit(Message::NetworkChanged(changes)).await;
             }
         }
     }))
+}
+
+/// What a burst of NetworkManager events was about.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkChanges {
+    /// Access points came, went or changed their signal strength.
+    access_points: bool,
+    restarted: bool,
+    /// Anything else, including a restart.
+    other: bool,
+}
+
+impl NetworkChanges {
+    fn add(&mut self, event: &NetworkEvent) {
+        match event {
+            NetworkEvent::AccessPointsChanged => self.access_points = true,
+            NetworkEvent::NetworkManagerRestarted => {
+                self.restarted = true;
+                self.other = true;
+            }
+            _ => self.other = true,
+        }
+    }
+}
+
+/// Waits for an event, then takes everything that arrives within [`EVENT_SETTLE_TIME`] with it.
+async fn next_changes<E>(
+    events: &mut (impl Stream<Item = Result<NetworkEvent, E>> + Unpin),
+) -> Option<(NetworkChanges, Vec<E>)> {
+    let mut next = Some(events.next().await?);
+    tokio::time::sleep(EVENT_SETTLE_TIME).await;
+
+    let mut changes = NetworkChanges::default();
+    let mut errors = Vec::new();
+    while let Some(event) = next {
+        match event {
+            Ok(event) => changes.add(&event),
+            Err(e) => errors.push(e),
+        }
+        next = events.next().now_or_never().flatten();
+    }
+    Some((changes, errors))
+}
+
+/// Reads only the signal strength of the network in use, with two calls on a connection that is kept.
+/// A snapshot takes a new connection and 200 to 300 calls, and the strength can change every few seconds.
+fn active_strength_task(device: OwnedObjectPath) -> Task<Message> {
+    cosmic::task::future(async move {
+        match active_strength(&device).await {
+            Ok(strength) => Message::ActiveStrength(strength),
+            Err(e) => {
+                tracing::debug!("active access point: {e}");
+                Message::Refresh
+            }
+        }
+    })
+}
+
+async fn active_strength(device: &OwnedObjectPath) -> Result<u8, Box<dyn std::error::Error>> {
+    static MANAGER: OnceCell<NmrsManager> = OnceCell::const_new();
+    let conn = MANAGER
+        .get_or_try_init(NmrsManager::new)
+        .await?
+        .dbus_connection();
+
+    let access_point: OwnedObjectPath =
+        nm_property(conn, device, "Device.Wireless", "ActiveAccessPoint")
+            .await?
+            .try_into()?;
+    Ok(nm_property(conn, &access_point, "AccessPoint", "Strength")
+        .await?
+        .try_into()?)
+}
+
+async fn nm_property(
+    conn: &zbus::Connection,
+    path: &OwnedObjectPath,
+    interface: &str,
+    name: &str,
+) -> zbus::Result<OwnedValue> {
+    conn.call_method(
+        Some("org.freedesktop.NetworkManager"),
+        path,
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &(format!("org.freedesktop.NetworkManager.{interface}"), name),
+    )
+    .await?
+    .body()
+    .deserialize()
 }
 
 fn snapshot_to_applet(snapshot: NetworkSnapshot) -> AppletSnapshot {
@@ -764,6 +865,18 @@ fn snapshot_to_applet(snapshot: NetworkSnapshot) -> AppletSnapshot {
         })
         .collect();
 
+    let active_wifi_device = snapshot
+        .active_connections
+        .iter()
+        .find_map(|conn| match conn {
+            ActiveConnection::Wifi(wifi) => snapshot
+                .wifi_devices
+                .iter()
+                .find(|device| wifi.interface.as_ref() == Some(&device.interface)),
+            _ => None,
+        })
+        .map(|device| device.path.clone());
+
     AppletSnapshot {
         state: NetworkManagerState {
             wifi_enabled: snapshot.wifi.enabled,
@@ -777,6 +890,7 @@ fn snapshot_to_applet(snapshot: NetworkSnapshot) -> AppletSnapshot {
         known_vpns,
         ssid_to_uuid,
         captive_portal_url: summary.connectivity.captive_portal_url.clone(),
+        active_wifi_device,
     }
 }
 
@@ -786,6 +900,7 @@ impl CosmicNetworkApplet {
         self.nm_state.devices = snapshot.devices.into_iter().map(Arc::new).collect();
         self.nm_state.known_vpns = snapshot.known_vpns;
         self.nm_state.ssid_to_uuid = snapshot.ssid_to_uuid;
+        self.active_wifi_device = snapshot.active_wifi_device;
         self.update_nm_state(snapshot.state);
         self.clear_completed_pending_vpn();
 
@@ -1070,8 +1185,10 @@ pub(crate) enum Message {
     Error(String),
     /// Identity update from the dialog
     IdentityUpdate(String),
-    /// An update from NetworkManager.
-    NetworkEvent(NetworkEvent),
+    /// Something changed in NetworkManager.
+    NetworkChanged(NetworkChanges),
+    /// Signal strength of the network in use.
+    ActiveStrength(u8),
     /// Update the password from the dialog
     PasswordUpdate(SecureString),
     /// Update applet state from NetworkManager.
@@ -1456,8 +1573,8 @@ impl cosmic::Application for CosmicNetworkApplet {
                 }
                 return snapshot_task().map(cosmic::Action::App);
             }
-            Message::NetworkEvent(event) => {
-                if matches!(event, NetworkEvent::NetworkManagerRestarted) {
+            Message::NetworkChanged(changes) => {
+                if changes.restarted {
                     tracing::debug!(
                         "NetworkManager restarted; refreshing network snapshot and secret agent"
                     );
@@ -1468,7 +1585,29 @@ impl cosmic::Application for CosmicNetworkApplet {
                         }
                     }
                 }
+                // Without the popup only the icon shows access points, and opening it takes a snapshot.
+                if !changes.other && self.popup.is_none() {
+                    return match self.active_wifi_device.clone() {
+                        Some(device) => active_strength_task(device).map(cosmic::Action::App),
+                        None => Task::none(),
+                    };
+                }
                 return snapshot_task().map(cosmic::Action::App);
+            }
+            Message::ActiveStrength(new_strength) => {
+                if let Some(strength) =
+                    self.nm_state
+                        .nm_state
+                        .active_conns
+                        .iter_mut()
+                        .find_map(|conn| match conn {
+                            ActiveConnectionInfo::WiFi { strength, .. } => Some(strength),
+                            _ => None,
+                        })
+                {
+                    *strength = new_strength;
+                    self.update_icon_name();
+                }
             }
             Message::PasswordUpdate(entered_pw) => {
                 if let Some(NewConnectionState::EnterPassword { password, .. }) =
@@ -2289,5 +2428,41 @@ fn active_conn_hw_address(conn: &ActiveConnectionInfo) -> HwAddress {
             HwAddress::from_str(hw_address).unwrap_or_default()
         }
         ActiveConnectionInfo::Vpn { .. } => HwAddress::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_burst_of_events_is_one_change() {
+        let (tx, mut rx) = unbounded::<Result<NetworkEvent, ()>>();
+        for _ in 0..30 {
+            tx.unbounded_send(Ok(NetworkEvent::AccessPointsChanged))
+                .unwrap();
+        }
+        let (changes, errors) = next_changes(&mut rx).await.unwrap();
+        assert!(changes.access_points && !changes.other && errors.is_empty());
+        assert!(rx.next().now_or_never().is_none());
+
+        tx.unbounded_send(Ok(NetworkEvent::AccessPointsChanged))
+            .unwrap();
+        tx.unbounded_send(Ok(NetworkEvent::NetworkManagerRestarted))
+            .unwrap();
+        tx.unbounded_send(Err(())).unwrap();
+        drop(tx);
+        let (changes, errors) = next_changes(&mut rx).await.unwrap();
+        assert!(changes.other && changes.restarted && errors.len() == 1);
+        assert!(next_changes(&mut rx).await.is_none());
+    }
+
+    /// Run against a mock or a real bus: `NM_WIFI_DEVICE=<object path> cargo test -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs NetworkManager with an active Wi-Fi connection"]
+    async fn reads_the_active_strength() {
+        let device = std::env::var("NM_WIFI_DEVICE").unwrap();
+        let device = OwnedObjectPath::try_from(device).unwrap();
+        assert!(active_strength(&device).await.unwrap() > 0);
     }
 }
