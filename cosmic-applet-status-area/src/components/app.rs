@@ -23,7 +23,7 @@ use cosmic::{
 use std::collections::BTreeMap;
 
 use crate::{
-    components::status_menu,
+    components::{long_press::long_press, status_menu},
     subscriptions::{status_notifier_item::StatusNotifierItem, status_notifier_watcher},
 };
 
@@ -538,11 +538,15 @@ impl cosmic::Application for App {
             .iter()
             .take(overflow_index.unwrap_or(self.menus.len()))
             .map(|(id, menu)| {
-                mouse_area(menu_icon_button(&self.core.applet, menu).on_press(Msg::Activate(*id)))
-                    .on_right_press(Msg::TogglePopup(*id))
-                    .on_enter(Msg::Hovered(Some(*id)))
-                    .on_exit(Msg::Hovered(None))
-                    .into()
+                mouse_area(long_press(
+                    menu_icon_button(&self.core.applet, menu).on_press(Msg::Activate(*id)),
+                    self.core.applet.anchor,
+                    Msg::TogglePopup(*id),
+                ))
+                .on_right_press(Msg::TogglePopup(*id))
+                .on_enter(Msg::Hovered(Some(*id)))
+                .on_exit(Msg::Hovered(None))
+                .into()
             });
 
         self.core

@@ -2,4 +2,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 pub mod app;
+mod long_press;
 pub mod status_menu;
