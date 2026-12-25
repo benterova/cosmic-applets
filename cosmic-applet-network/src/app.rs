@@ -79,7 +79,8 @@ impl From<NewConnectionState> for AccessPoint {
 
 pub static SECURE_INPUT_WIFI: LazyLock<Id> = LazyLock::new(Id::unique);
 
-const MAX_LIST_HEIGHT: f32 = 300.0;
+// The tablet is 800 logical pixels high in landscape, and the panel takes some of that.
+const MAX_POPUP_HEIGHT: f32 = 700.0;
 
 /// How long to gather events before acting on them. A scan reports every access point on its own.
 const EVENT_SETTLE_TIME: Duration = Duration::from_millis(300);
@@ -365,14 +366,6 @@ fn wifi_icon(strength: u8) -> &'static str {
     }
 }
 
-fn scrollable_list<'a>(
-    items: impl IntoIterator<Item = Element<'a, Message>>,
-) -> Element<'a, Message> {
-    container(scrollable(column::with_children(items)).height(Length::Shrink))
-        .max_height(MAX_LIST_HEIGHT)
-        .into()
-}
-
 fn vpn_section<'a>(
     nm_state: &'a MyNetworkState,
     show_available_vpns: bool,
@@ -499,7 +492,7 @@ fn vpn_section<'a>(
                 vpn_list.push(btn.into());
             }
             if !vpn_list.is_empty() {
-                vpn_col = vpn_col.push(scrollable_list(vpn_list));
+                vpn_col = vpn_col.push(column::with_children(vpn_list));
             }
         }
     }
@@ -1037,9 +1030,12 @@ impl CosmicNetworkApplet {
             .push(padded_control(divider::horizontal::default()).padding([space_xxs, space_s]))
             .push(menu_button(text::body(fl!("settings"))).on_press(Message::OpenSettings));
 
+        // One scroll area for the whole popup: the compositor moves it, but does not make it smaller.
+        let content = scrollable(content.padding([8, 0, 8, 0])).height(Length::Shrink);
+
         self.core
             .applet
-            .popup_container(content.padding([8, 0, 8, 0]))
+            .popup_container(container(content).max_height(MAX_POPUP_HEIGHT))
             .into()
     }
 
@@ -2112,7 +2108,17 @@ impl cosmic::Application for CosmicNetworkApplet {
             return self.view_window_return(content);
         }
 
+        // The password field comes below the known networks, so make room for it.
+        let entering_password = self.show_visible_networks
+            && matches!(
+                self.new_connection,
+                Some(NewConnectionState::EnterPassword { .. })
+            );
+
         for known in &self.nm_state.nm_state.known_access_points {
+            if entering_password {
+                break;
+            }
             if matches!(known.state, DeviceState::Activated) {
                 continue;
             }
@@ -2392,7 +2398,7 @@ impl cosmic::Application for CosmicNetworkApplet {
                     .on_press(Message::SelectWirelessAccessPoint(ap.clone()));
                     button.into()
                 });
-            content = content.push(scrollable_list(list_col));
+            content = content.push(column::with_children(list_col));
         }
 
         // Add VPN connections section after wireless networks when they are expanded
