@@ -339,11 +339,13 @@ struct CosmicNetworkApplet {
 }
 
 fn wifi_icon(strength: u8) -> &'static str {
-    if strength < 25 {
+    // For the network in use, NetworkManager counts from 30 (-90 dBm) to 100 (-20 dBm). So -55 dBm, which is as good as it
+    // gets in a room, is 65 there. For the others it counts more steeply, and these limits are about -61, -70 and -79 dBm.
+    if strength < 35 {
         "network-wireless-signal-weak-symbolic"
     } else if strength < 50 {
         "network-wireless-signal-ok-symbolic"
-    } else if strength < 75 {
+    } else if strength < 65 {
         "network-wireless-signal-good-symbolic"
     } else {
         "network-wireless-signal-excellent-symbolic"
