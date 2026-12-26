@@ -461,7 +461,7 @@ fn vpn_section<'a>(
                     .map(|pending| pending.action);
 
                 let mut btn_content = vec![
-                    icon::from_name("network-vpn-symbolic")
+                    icon::from_name("preferences-vpn-symbolic")
                         .size(24)
                         .symbolic(true)
                         .into(),
@@ -985,7 +985,7 @@ impl CosmicNetworkApplet {
                 .iter()
                 .any(|conn| matches!(conn, ActiveConnectionInfo::Vpn { .. }))
         {
-            self.icon_name = "network-vpn-symbolic".to_string();
+            self.icon_name = "preferences-vpn-symbolic".to_string();
             return;
         }
 
@@ -1801,7 +1801,7 @@ impl cosmic::Application for CosmicNetworkApplet {
                                 row::with_children([
                                     Element::from(
                                         icon::icon(
-                                            icon::from_name("network-vpn-symbolic")
+                                            icon::from_name("preferences-vpn-symbolic")
                                                 .symbolic(true)
                                                 .into(),
                                         )
