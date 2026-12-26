@@ -36,6 +36,8 @@ pub enum Msg {
     StatusMenu((usize, status_menu::Msg)),
     StatusNotifier(status_notifier_watcher::Event),
     TogglePopup(usize),
+    /// A long press opens the menu, whatever was open before.
+    OpenPopup(usize),
     Hovered(Option<usize>),
     WheelScrolled(ScrollDelta),
     Surface(surface::Action<Msg>),
@@ -66,6 +68,13 @@ impl App {
 
     fn next_popup_id(&mut self) -> window::Id {
         window::Id::unique()
+    }
+
+    fn close_menu(&mut self) -> app::Task<Msg> {
+        if let Some(menu) = self.open_menu.take().and_then(|id| self.menus.get(&id)) {
+            menu.closed();
+        }
+        self.popup.take().map_or_else(Task::none, destroy_popup)
     }
 
     fn resize_window(&self) -> app::Task<Msg> {
@@ -183,12 +192,21 @@ impl cosmic::Application for App {
                 }
                 Task::none()
             }
-            Msg::StatusMenu((id, msg)) => match self.menus.get_mut(&id) {
-                Some(state) => state
+            Msg::StatusMenu((id, msg)) => {
+                // Choosing an entry closes the menu, opening a submenu does not.
+                let chosen = matches!(msg, status_menu::Msg::Click(_, false));
+                let Some(state) = self.menus.get_mut(&id) else {
+                    return Task::none();
+                };
+                let task = state
                     .update(msg, id, self.token_tx.as_ref())
-                    .map(move |msg| cosmic::action::app(Msg::StatusMenu((id, msg)))),
-                None => Task::none(),
-            },
+                    .map(move |msg| cosmic::action::app(Msg::StatusMenu((id, msg))));
+                if chosen {
+                    Task::batch([task, self.close_menu()])
+                } else {
+                    task
+                }
+            }
             Msg::StatusNotifier(event) => match event {
                 status_notifier_watcher::Event::Connected(connection) => {
                     self.connection = Some(connection);
@@ -232,6 +250,13 @@ impl cosmic::Application for App {
                     Task::none()
                 }
             },
+            Msg::OpenPopup(id) => {
+                if self.open_menu == Some(id) && self.popup.is_some() {
+                    return Task::none();
+                }
+                let close = self.close_menu();
+                Task::batch([close, self.update(Msg::TogglePopup(id))])
+            }
             Msg::TogglePopup(id) => {
                 self.open_menu = if self.open_menu.is_none() {
                     Some(id)
@@ -314,10 +339,9 @@ impl cosmic::Application for App {
                         }
                         return Task::none();
                     }
-                    if let Some(((state, id), token)) = str::parse(&id)
+                    if let Some((state, id)) = str::parse(&id)
                         .ok()
                         .and_then(|id: usize| self.menus.get_mut(&id).map(|m| (m, id)))
-                        .zip(token)
                     {
                         return state
                             .update(
@@ -541,7 +565,7 @@ impl cosmic::Application for App {
                 mouse_area(long_press(
                     menu_icon_button(&self.core.applet, menu).on_press(Msg::Activate(*id)),
                     self.core.applet.anchor,
-                    Msg::TogglePopup(*id),
+                    Msg::OpenPopup(*id),
                 ))
                 .on_right_press(Msg::TogglePopup(*id))
                 .on_enter(Msg::Hovered(Some(*id)))

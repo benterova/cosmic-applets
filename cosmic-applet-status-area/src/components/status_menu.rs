@@ -17,7 +17,8 @@ pub enum Msg {
     Layout(Result<Layout, String>),
     Icon(IconUpdate),
     Click(i32, bool),
-    ClickToken(String),
+    /// The answer to the token request of a click, without a token if there is none.
+    ClickToken(Option<String>),
 }
 
 pub struct State {
@@ -113,17 +114,24 @@ impl State {
                 iced::Task::none()
             }
             Msg::Click(id, is_submenu) => {
-                if let Some(token_tx) = token_tx {
-                    _ = token_tx.send(TokenRequest {
-                        app_id: super::app::App::APP_ID.to_string(),
-                        exec: menu_id.to_string(),
-                    });
-                }
                 self.click_event = Some((id, is_submenu));
-                iced::Task::none()
+                let asked = token_tx.is_some_and(|token_tx| {
+                    token_tx
+                        .send(TokenRequest {
+                            app_id: super::app::App::APP_ID.to_string(),
+                            exec: menu_id.to_string(),
+                        })
+                        .is_ok()
+                });
+                if asked {
+                    iced::Task::none()
+                } else {
+                    // An entry like Quit works without a token as well.
+                    self.update(Msg::ClickToken(None), menu_id, None)
+                }
             }
             Msg::ClickToken(token) => {
-                let Some((id, is_submenu)) = self.click_event else {
+                let Some((id, is_submenu)) = self.click_event.take() else {
                     return iced::Task::none();
                 };
                 let item_proxy = self.item.item_proxy().clone();
@@ -132,7 +140,9 @@ impl State {
                     return iced::Task::none();
                 };
                 tokio::spawn(async move {
-                    let _ = item_proxy.provide_xdg_activation_token(token).await;
+                    if let Some(token) = token {
+                        let _ = item_proxy.provide_xdg_activation_token(token).await;
+                    }
                     let _ = menu_proxy.event(id, "clicked", &0.into(), 0).await;
                 });
                 if is_submenu {
@@ -141,8 +151,6 @@ impl State {
                     } else {
                         None
                     };
-                } else {
-                    // TODO: Close menu?
                 }
                 iced::Task::none()
             }

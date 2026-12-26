@@ -23,8 +23,9 @@ const LONG_PRESS: Duration = Duration::from_millis(500);
 /// In tablet mode the compositor holds a touch on the top panel back for up to 450 ms. A quick
 /// tap arrives as press and release together, so only a short wait is left for us.
 const HELD_LONG_PRESS: Duration = Duration::from_millis(150);
-/// Movement below this still counts as holding still.
-const SLOP: f32 = 12.0;
+/// Movement below this still counts as holding still. Half an icon: a finger rolls and trembles
+/// more on the edge of the screen than in the middle.
+const SLOP: f32 = 20.0;
 
 fn delay(desktop_mode: bool, anchor: PanelAnchor) -> Duration {
     if !desktop_mode && matches!(anchor, PanelAnchor::Top) {
