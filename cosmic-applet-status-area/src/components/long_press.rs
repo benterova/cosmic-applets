@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 const LONG_PRESS: Duration = Duration::from_millis(500);
 /// In tablet mode the compositor holds a touch on the top panel back for up to 450 ms. A quick
 /// tap arrives as press and release together, so only a short wait is left for us.
-const HELD_LONG_PRESS: Duration = Duration::from_millis(150);
+const HELD_LONG_PRESS: Duration = Duration::from_millis(50);
 /// Movement below this still counts as holding still. Half an icon: a finger rolls and trembles
 /// more on the edge of the screen than in the middle.
 const SLOP: f32 = 20.0;
@@ -44,6 +44,8 @@ fn desktop_mode() -> bool {
 #[derive(Default)]
 struct State {
     press: Option<Press>,
+    /// The finger whose long press was answered, while it is still down.
+    answered: Option<touch::Finger>,
 }
 
 struct Press {
@@ -57,6 +59,7 @@ impl State {
     fn update(&mut self, event: &Event, over: bool, delay: impl FnOnce() -> Duration) -> bool {
         match event {
             Event::Touch(touch::Event::FingerPressed { id, position }) => {
+                self.answered = None;
                 // A second finger ends the press.
                 self.press = (self.press.is_none() && over).then(|| Press {
                     finger: *id,
@@ -77,16 +80,32 @@ impl State {
                 if self.press.as_ref().is_some_and(|press| press.finger == *id) {
                     self.press = None;
                 }
+                if self.answered == Some(*id) {
+                    self.answered = None;
+                }
             }
             Event::Window(window::Event::RedrawRequested(now)) => {
-                if self.press.as_ref().is_some_and(|press| *now >= press.due) {
-                    self.press = None;
+                if let Some(press) = self.press.take_if(|press| *now >= press.due) {
+                    self.answered = Some(press.finger);
                     return true;
                 }
             }
             _ => {}
         }
         false
+    }
+
+    /// The toolkit makes a right click of a finger that rests a little longer. It is the same
+    /// long press, and would close the menu again.
+    fn is_same_press(&self, event: &Event) -> bool {
+        self.answered.is_some()
+            && matches!(
+                event,
+                Event::Mouse(
+                    mouse::Event::ButtonPressed(mouse::Button::Right)
+                        | mouse::Event::ButtonReleased(mouse::Button::Right)
+                )
+            )
     }
 }
 
@@ -168,6 +187,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for LongPress<'_, Message>
         let long = state.update(event, cursor.is_over(layout.bounds()), || {
             delay(desktop_mode(), anchor)
         });
+        if state.is_same_press(event) {
+            shell.capture_event();
+            return;
+        }
         if let Some(press) = state.press.as_ref() {
             shell.request_redraw_at(press.due);
         }
@@ -284,6 +307,24 @@ mod tests {
         assert!(!state.update(&redraw(due - Duration::from_millis(1)), true, || LONG_PRESS));
         assert!(state.update(&redraw(due), true, || LONG_PRESS));
         assert!(!state.update(&redraw(due), true, || LONG_PRESS));
+    }
+
+    #[test]
+    fn the_right_click_of_the_same_press_is_dropped() {
+        let right = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right));
+        let mut state = State::default();
+        // One of a mouse, or of a finger whose long press was not seen here
+        assert!(!state.is_same_press(&right));
+        let due = press(&mut state);
+        assert!(!state.is_same_press(&right));
+        assert!(state.update(&redraw(due), true, || LONG_PRESS));
+        assert!(state.is_same_press(&right));
+        let lifted = Event::Touch(touch::Event::FingerLifted {
+            id: touch::Finger(1),
+            position: Point::ORIGIN,
+        });
+        assert!(!state.update(&lifted, true, || LONG_PRESS));
+        assert!(!state.is_same_press(&right));
     }
 
     #[test]
