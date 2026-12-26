@@ -285,7 +285,19 @@ fn layout_view(layout: &Layout, expanded: Option<i32>) -> cosmic::Element<'_, Ms
     .into()
 }
 
-fn row_button(content: Vec<cosmic::Element<Msg>>) -> cosmic::widget::Button<Msg> {
+fn row_button(mut content: Vec<cosmic::Element<Msg>>) -> cosmic::widget::Button<Msg> {
+    if cosmic::config::tablet_mode() {
+        // Makes the row high enough for a finger. `menu_button` wants to do the same with
+        // something 0 px wide, but a row leaves that out.
+        let padding = cosmic::applet::menu_control_padding();
+        let height = cosmic::config::TOUCH_TARGET - padding.top - padding.bottom;
+        content.push(
+            iced::widget::Space::new()
+                .width(1.0)
+                .height(height.max(0.0))
+                .into(),
+        );
+    }
     menu_button(
         iced::widget::Row::with_children(content)
             .spacing(8)
