@@ -20,6 +20,7 @@ tokio.workspace = true
 tracing-log.workspace = true
 tracing-subscriber.workspace = true
 tracing.workspace = true
+upower-zbus = { git = "https://github.com/pop-os/dbus-settings-bindings" }
 udev = "0.9"
 zbus.workspace = true
 serde.workspace = true

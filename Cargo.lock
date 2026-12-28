@@ -1063,6 +1063,7 @@ dependencies = [
  "tracing-log",
  "tracing-subscriber",
  "udev",
+ "upower-zbus",
  "zbus 6.5.0",
 ]
 

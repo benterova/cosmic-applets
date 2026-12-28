@@ -3,6 +3,7 @@
 
 mod app;
 mod backend;
+mod charge;
 mod config;
 mod dgpu;
 mod localize;

@@ -9,6 +9,7 @@ seconds = s
 minutes = m
 hours = h
 until-empty = until empty
+until-full = until full
 power-settings = Power & Battery settings...
 dgpu-running = Discrete GPU is active and can reduce battery life
 dgpu-applications = Applications using {$gpu_name} discrete GPU

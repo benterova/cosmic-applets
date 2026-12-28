@@ -6,6 +6,7 @@ use crate::{
         Power, PowerProfileRequest, PowerProfileUpdate, get_charging_limit,
         power_profile_subscription, set_charging_limit, unset_charging_limit,
     },
+    charge::{self, Estimate, Sample, Swap, format_minutes},
     config,
     dgpu::{Entry, GpuUpdate, dgpu_subscription},
     fl,
@@ -40,7 +41,10 @@ use cosmic_settings_upower_subscription::{
 };
 
 use rustc_hash::FxHashMap;
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 use tokio::sync::mpsc::UnboundedSender;
 
 // XXX improve
@@ -83,6 +87,8 @@ struct CosmicBatteryApplet {
     gpus: FxHashMap<PathBuf, GPUData>,
     update_trigger: Option<UnboundedSender<()>>,
     time_remaining: Duration,
+    charge: Estimate,
+    swap: Swap,
     max_kbd_brightness: Option<i32>,
     kbd_brightness: Option<i32>,
     max_screen_brightness: Option<i32>,
@@ -170,6 +176,38 @@ impl CosmicBatteryApplet {
         self.update_battery(self.battery_percent, self.on_battery);
     }
 
+    /// Minutes until full, if they alternate with the percentage in the panel.
+    fn panel_minutes(&self) -> Option<u32> {
+        self.charge
+            .minutes()
+            .filter(|_| self.config.show_percentage && !self.on_battery && !self.no_battery)
+    }
+
+    /// The text beside the icon. While it alternates, it has one width for both.
+    fn panel_text<'a>(
+        &self,
+        text: impl Fn(String) -> text::Text<'a, cosmic::Theme>,
+    ) -> Element<'a, Message> {
+        let percent = format!("{:.0}%", self.battery_percent);
+        let Some(minutes) = self.panel_minutes() else {
+            return text(percent).into();
+        };
+        let mut shown = text(if self.swap.shows_time() {
+            format_minutes(minutes)
+        } else {
+            percent
+        });
+        if self.swap.fading() {
+            let theme = theme::active();
+            let mut color = Color::from(theme.cosmic().background(theme.transparent).on);
+            color.a *= self.swap.opacity();
+            shown = shown.class(theme::Text::Color(color));
+        }
+        // The first one gives the size.
+        let room = text(charge::widest(minutes)).class(theme::Text::Color(Color::TRANSPARENT));
+        cosmic::iced::widget::stack![room, shown].into()
+    }
+
     fn panel_icon_name(&self) -> &str {
         if self.no_battery {
             if self.screen_brightness.is_some() {
@@ -199,6 +237,10 @@ enum Message {
     SetChargingLimit(bool),
     KeyboardBacklight(KeyboardBacklightUpdate),
     UpowerDevice(DeviceDbusEvent),
+    Charge(Sample),
+    Swap,
+    Frame(window::Id, Instant),
+    SwapStep(Instant),
     GpuInit(UnboundedSender<()>),
     GpuOn(PathBuf, String, Option<Vec<Entry>>),
     GpuOff(PathBuf),
@@ -412,11 +454,37 @@ impl cosmic::Application for CosmicBatteryApplet {
                     self.no_battery = false;
                     self.update_battery(percent, on_battery);
                     self.time_remaining = Duration::from_secs(time_to_empty as u64);
+                    if on_battery {
+                        self.charge.clear();
+                        self.swap.stop();
+                    }
                 }
                 DeviceDbusEvent::NoBattery => {
                     self.no_battery = true;
                 }
             },
+            Message::Charge(sample) => {
+                let target = if self.charging_limit.unwrap_or_default() {
+                    80.0
+                } else {
+                    100.0
+                };
+                self.charge.add(Instant::now(), sample, target);
+                if self.panel_minutes().is_none() {
+                    self.swap.stop();
+                }
+            }
+            Message::Swap => {
+                if self.panel_minutes().is_some() {
+                    self.swap.begin();
+                }
+            }
+            Message::SwapStep(now) => self.swap.frame(now),
+            Message::Frame(id, now) => {
+                if self.core.main_window_id() == Some(id) {
+                    self.swap.frame(now);
+                }
+            }
             Message::KeyboardBacklight(event) => match event {
                 KeyboardBacklightUpdate::Sender(tx) => {
                     self.kbd_sender = Some(tx);
@@ -454,6 +522,9 @@ impl cosmic::Application for CosmicBatteryApplet {
             }
             Message::ConfigChanged(config) => {
                 self.config = config;
+                if !self.config.show_percentage {
+                    self.swap.stop();
+                }
             }
             Message::OpenSettings => {
                 let exec = "cosmic-settings power".to_string();
@@ -567,29 +638,26 @@ impl cosmic::Application for CosmicBatteryApplet {
         ];
 
         if self.config.show_percentage && !self.no_battery {
-            let text = format!("{:.0}%", self.battery_percent);
+            children.push(self.panel_text(|text| {
+                let t = if is_horizontal {
+                    self.core.applet.text(text)
+                } else {
+                    match &self.core.applet.size {
+                        Size::Hardcoded(_) => text::text(text),
+                        Size::PanelSize(PanelSize::XS) => text::caption(text),
+                        Size::PanelSize(PanelSize::S) => text::body(text),
+                        Size::PanelSize(PanelSize::M) => text::title4(text),
+                        Size::PanelSize(PanelSize::L) => text::title3(text),
+                        _ => text::title2(text),
+                    }
+                    .width(Length::Fixed(suggested_size.0 as f32))
+                };
 
-            let t = if is_horizontal {
-                self.core.applet.text(text)
-            } else {
-                match &self.core.applet.size {
-                    Size::Hardcoded(_) => text::text(text),
-                    Size::PanelSize(PanelSize::XS) => text::caption(text),
-                    Size::PanelSize(PanelSize::S) => text::body(text),
-                    Size::PanelSize(PanelSize::M) => text::title4(text),
-                    Size::PanelSize(PanelSize::L) => text::title3(text),
-                    _ => text::title2(text),
-                }
-                .width(Length::Fixed(suggested_size.0 as f32))
-            };
-
-            children.push(
                 t.font(cosmic::font::default())
                     .height(Length::Fixed(suggested_size.1 as f32))
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center)
-                    .into(),
-            );
+            }));
         }
 
         let btn_content: Element<_> = if is_horizontal {
@@ -664,7 +732,14 @@ impl cosmic::Application for CosmicBatteryApplet {
 
         let name = text::body(fl!("battery"));
         let description = text::caption(
-            if !self.on_battery || self.time_remaining == Duration::from_secs(0u64) {
+            if let Some(minutes) = self.charge.minutes().filter(|_| !self.on_battery) {
+                format!(
+                    "{} {} ({:.0}%)",
+                    format_minutes(minutes),
+                    fl!("until-full"),
+                    self.battery_percent
+                )
+            } else if !self.on_battery || self.time_remaining == Duration::from_secs(0u64) {
                 format!("{:.0}%", self.battery_percent)
             } else {
                 format!(
@@ -1007,6 +1082,17 @@ impl cosmic::Application for CosmicBatteryApplet {
         ];
         if let Some(conn) = self.zbus_connection.clone() {
             subscriptions.push(settings_daemon::subscription(conn).map(Message::SettingsDaemon));
+        }
+        // On battery there is nothing to estimate and nothing to swap, so nothing of this runs.
+        if !self.on_battery && !self.no_battery {
+            subscriptions.push(charge::subscription().map(Message::Charge));
+        }
+        if self.swap.waits_for_frame() {
+            subscriptions.push(window::frames().map(|(id, at)| Message::Frame(id, at)));
+        } else if self.swap.fading() {
+            subscriptions.push(self.swap.steps().map(Message::SwapStep));
+        } else if self.panel_minutes().is_some() {
+            subscriptions.push(self.swap.timer().map(|()| Message::Swap));
         }
         Subscription::batch(subscriptions)
     }
