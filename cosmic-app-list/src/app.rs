@@ -309,7 +309,7 @@ impl DockItem {
                     .width(Length::Shrink)
                     .height(Length::Shrink),
             )
-            .on_right_release(Message::Popup(*id, window_id))
+            .on_right_release(Message::Card(*id, window_id))
             .on_middle_release(Message::Exec(Arc::clone(desktop_info), None, None))
             .into()
         } else {
@@ -393,6 +393,8 @@ pub enum Message {
     Wayland(Box<WaylandUpdate>),
     PinApp(u32),
     UnpinApp(u32),
+    /// Asks for the card of an application, or opens the menu if nobody has one.
+    Card(u32, window::Id),
     Popup(u32, window::Id),
     Pressed(window::Id),
     ToplevelListPopup(u32, window::Id),
@@ -419,6 +421,26 @@ pub enum Message {
     OpenFavorites,
     OpenActive,
     Surface(surface::Action<Message>),
+}
+
+/// The home screen of the tablet edition shows a card with the settings of an application. Returns false if it does not
+/// run or does not know the application.
+async fn open_card(app: String) -> bool {
+    let Some(Some(session)) = SHARED_ZBUS_SESSION.get() else {
+        return false;
+    };
+    let no_data = std::collections::HashMap::<&str, zbus::zvariant::Value<'_>>::new();
+    let body = ("card", vec![app.as_str()], no_data);
+    let call = session.call_method(
+        Some("io.github.cosmic_ext.TabletHome"),
+        "/io/github/cosmic_ext/TabletHome",
+        Some("org.freedesktop.DbusActivation"),
+        "ActivateAction",
+        &body,
+    );
+    tokio::time::timeout(std::time::Duration::from_millis(600), call)
+        .await
+        .is_ok_and(|reply| reply.is_ok())
 }
 
 fn index_in_list(
@@ -882,6 +904,25 @@ impl cosmic::Application for CosmicAppList {
 
     fn update(&mut self, message: Self::Message) -> app::Task<Self::Message> {
         match message {
+            Message::Card(id, parent_window_id) => {
+                let app = self
+                    .active_list
+                    .iter()
+                    .chain(self.pinned_list.iter())
+                    .find(|group| group.id == id)
+                    .map(|group| group.desktop_info.id().to_string());
+                // A menu that is open closes first, as before.
+                let Some(app) = app.filter(|_| self.popup.is_none()) else {
+                    return self.update(Message::Popup(id, parent_window_id));
+                };
+                return Task::perform(open_card(app), move |opened| {
+                    cosmic::Action::App(if opened {
+                        Message::ClosePopup
+                    } else {
+                        Message::Popup(id, parent_window_id)
+                    })
+                });
+            }
             Message::Popup(id, parent_window_id) => {
                 if let Some(Popup {
                     parent,
