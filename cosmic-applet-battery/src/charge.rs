@@ -42,6 +42,26 @@ const EMPTY: f64 = 3.0;
 /// Seconds over which the use is averaged. What comes in the next hours is guessed best from about the last hour:
 /// tried with 5 minutes to 4 hours on UPower's records of six days.
 const AVERAGE_USE: f64 = 3600.0;
+/// That alone notices a game or a film far too late. So there is a second, short average. When it is this far (as a
+/// logarithm: 35 % more or 26 % less) from the long one, the use is another one, and the long one follows within minutes,
+/// until both are about equal.
+const RECENT_USE: f64 = 420.0;
+const FOLLOW_USE: f64 = 300.0;
+const OTHER_USE: f64 = 0.3;
+const SAME_USE: f64 = 0.07;
+/// A time that is too long is worse than one that is too short.
+const CAUTION: f64 = 1.08;
+/// Minutes between two times in the panel, and how far the new one must be away: less when it goes down than when it goes
+/// up, so that the time falls and does not go to and fro.
+const ROUND_LEFT: f64 = 10.0;
+const DOWN: f64 = 0.7;
+const UP: f64 = 2.0;
+/// After a start the use is taken from what UPower wrote down in this time, in seconds.
+const HISTORY: u32 = 24 * 3600;
+/// More than UPower can have in that time, else it makes averages of them.
+const HISTORY_LENGTH: u32 = 6000;
+/// W. UPower does not write down whether the screen was on. With less than this it was off.
+const SCREEN_USE: f64 = 0.7;
 /// The gauge gives an average, so for a while after the screen comes on or the charger goes, it is still the old one.
 const SETTLE_USE: Duration = Duration::from_secs(45);
 /// So much use must be known before there is a time at all. This is only so after a start of the desktop.
@@ -147,14 +167,36 @@ impl Estimate {
     }
 }
 
-/// Time left on battery, if the tablet is used as in about the last hour of screen time. The average outlives sleep,
-/// charging and the time with the screen off; none of these counts as use.
+/// An average in which older values count less and less.
+#[derive(Debug, Clone, Copy, Default)]
+struct Average {
+    sum: f64,
+    weight: f64,
+}
+
+impl Average {
+    fn add(&mut self, value: f64, seconds: f64, over: f64) {
+        let keep = (-seconds / over).exp();
+        self.sum = self.sum * keep + value * (1.0 - keep);
+        self.weight = self.weight * keep + 1.0 - keep;
+    }
+
+    fn get(&self) -> Option<f64> {
+        (self.weight > 0.0).then(|| self.sum / self.weight)
+    }
+}
+
+/// Time left on battery, if the tablet is used as in about the last hour of screen time, or as in the last minutes if
+/// that is clearly another use. The average outlives sleep, charging and the time with the screen off; none of these
+/// counts as use.
 #[derive(Debug, Clone, Default)]
 pub struct Left {
     /// First and last sample since the screen came on or the charger went
     since: Option<(SystemTime, SystemTime)>,
-    sum: f64,
-    weight: f64,
+    usual: Average,
+    recent: Average,
+    /// The usual one follows the recent one
+    follows: bool,
     known: Duration,
     shown: Option<u32>,
 }
@@ -171,46 +213,65 @@ impl Left {
         self.shown = None;
     }
 
+    /// What UPower wrote down before this program started, oldest first.
+    pub fn history(&mut self, records: &[Record]) {
+        for record in records {
+            let used = record.discharging && record.rate > SCREEN_USE;
+            self.learn(record.time, used, record.rate);
+        }
+        self.pause();
+    }
+
+    fn learn(&mut self, now: SystemTime, used: bool, rate: f64) {
+        if !used {
+            self.since = None;
+            return;
+        }
+        let (start, last) = self
+            .since
+            .filter(|(_, last)| now.duration_since(*last).is_ok_and(|d| d <= PAUSE))
+            .unwrap_or((now, now));
+        self.since = Some((start, now));
+        if rate <= 0.0 || !now.duration_since(start).is_ok_and(|d| d >= SETTLE_USE) {
+            return;
+        }
+        let step = now.duration_since(last).unwrap_or_default();
+        let seconds = step.as_secs_f64();
+        self.recent.add(rate, seconds, RECENT_USE);
+        match (self.usual.get(), self.recent.get()) {
+            (Some(usual), Some(recent)) if self.known >= KNOWN_USE => {
+                let limit = if self.follows { SAME_USE } else { OTHER_USE };
+                self.follows = (recent / usual).ln().abs() > limit;
+                if self.follows {
+                    self.usual.add(recent, seconds, FOLLOW_USE);
+                } else {
+                    self.usual.add(rate, seconds, AVERAGE_USE);
+                }
+            }
+            _ => self.usual.add(rate, seconds, AVERAGE_USE),
+        }
+        self.known += step;
+    }
+
     pub fn add(&mut self, now: SystemTime, sample: Sample) {
         if !sample.discharging {
             return self.pause();
         }
-        if sample.screen {
-            let (start, last) = self
-                .since
-                .filter(|(_, last)| now.duration_since(*last).is_ok_and(|d| d <= PAUSE))
-                .unwrap_or((now, now));
-            self.since = Some((start, now));
-            let step = now.duration_since(last).unwrap_or_default();
-            if now.duration_since(start).is_ok_and(|d| d >= SETTLE_USE) && sample.rate > 0.0 {
-                let keep = (-step.as_secs_f64() / AVERAGE_USE).exp();
-                self.sum = self.sum * keep + sample.rate * (1.0 - keep);
-                self.weight = self.weight * keep + 1.0 - keep;
-                self.known += step;
-            }
-        } else {
-            self.since = None;
-        }
-        if self.known < KNOWN_USE || self.weight <= 0.0 {
+        self.learn(now, sample.screen, sample.rate);
+        let Some(usual) = self.usual.get().filter(|_| self.known >= KNOWN_USE) else {
             return;
-        }
+        };
         let energy = (sample.percent - EMPTY) / 100.0 * sample.full;
-        let left = energy / (self.sum / self.weight) * 60.0;
+        let left = energy / (usual * CAUTION) * 60.0;
         if left <= 0.0 || left > LONGEST_USE {
             self.shown = None;
             return;
         }
-        let round = if left < 60.0 {
-            5.0
-        } else if left < 180.0 {
-            15.0
-        } else {
-            30.0
-        };
-        if self
-            .shown
-            .is_none_or(|shown| (left - f64::from(shown)).abs() > round * 0.7)
-        {
+        let round = if left < 60.0 { 5.0 } else { ROUND_LEFT };
+        if self.shown.is_none_or(|shown| {
+            let more = left - f64::from(shown);
+            more > round * UP || -more > round * DOWN
+        }) {
             self.shown = Some(((left / round).round() * round).max(5.0) as u32);
         }
     }
@@ -231,14 +292,10 @@ pub fn format_minutes(minutes: u32) -> String {
     }
 }
 
-/// Time left for the panel: "7h left", "45m left". Full hours, rounded down; nobody knows it better. The word is there
-/// because the bolt in the icon is too small to tell this time from the one until full.
+/// Time left for the panel: "4h 40m left", "45m left". The word is there because the bolt in the icon is too small to tell
+/// this time from the one until full.
 pub fn format_left(minutes: u32) -> String {
-    if minutes < 120 {
-        format!("{minutes}{} {}", fl!("minutes"), fl!("left"))
-    } else {
-        format!("{}{} {}", minutes / 60, fl!("hours"), fl!("left"))
-    }
+    format!("{} {}", format_minutes(minutes), fl!("left"))
 }
 
 /// As wide as any time that comes soon, so that nothing beside it moves.
@@ -246,8 +303,7 @@ pub fn widest(minutes: u32, on_battery: bool) -> String {
     let widest = match (on_battery, minutes) {
         (false, 0..600) => format_minutes(60),
         (false, _) => format_minutes(600),
-        (true, 0..120) => format_left(100),
-        (true, 120..600) => format_left(120),
+        (true, 0..600) => format_left(60),
         (true, _) => format_left(600),
     };
     widest
@@ -394,9 +450,20 @@ impl Sight {
     }
 }
 
+/// The power at one time, as UPower wrote it down.
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Record {
+    pub time: SystemTime,
+    pub discharging: bool,
+    /// W
+    pub rate: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     NoBattery,
+    /// Once, before the first update. Oldest first.
+    History(Vec<Record>),
     Update {
         on_battery: bool,
         percent: f64,
@@ -437,10 +504,34 @@ fn screen_on() -> bool {
     !any
 }
 
+/// Without any the use is simply not known yet.
+async fn history(device: &DeviceProxy<'_>) -> Vec<Record> {
+    let records = match device
+        .get_history("rate".into(), HISTORY, HISTORY_LENGTH)
+        .await
+    {
+        Ok(records) => records,
+        Err(err) => {
+            tracing::warn!("No history from upower: {err}");
+            return Vec::new();
+        }
+    };
+    let mut records: Vec<_> = records
+        .into_iter()
+        .map(|(time, rate, state)| Record {
+            time: SystemTime::UNIX_EPOCH + Duration::from_secs(time.into()),
+            discharging: state == BatteryState::Discharging as u32,
+            rate,
+        })
+        .collect();
+    records.sort_by_key(|record| record.time);
+    records
+}
+
 async fn events() -> zbus::Result<BoxStream<'static, Event>> {
     let connection = zbus::Connection::system().await?;
     let upower: UPowerProxy<'static> = UPowerProxy::new(&connection).await?;
-    let mut has_battery = false;
+    let mut battery = None;
     for path in upower.enumerate_devices().await? {
         let Ok(device) = DeviceProxy::builder(&connection).path(path).build().await else {
             continue;
@@ -448,13 +539,14 @@ async fn events() -> zbus::Result<BoxStream<'static, Event>> {
         if device.type_().await == Ok(BatteryType::Battery)
             && device.power_supply().await.unwrap_or_default()
         {
-            has_battery = true;
+            battery = Some(device);
             break;
         }
     }
-    if !has_battery {
+    let Some(battery) = battery else {
         return Ok(futures::stream::iter([Event::NoBattery]).boxed());
-    }
+    };
+    let past = Event::History(history(&battery).await);
 
     let device: DeviceProxy<'static> = upower.get_display_device().await?;
     let changes = futures::stream_select!(
@@ -466,7 +558,7 @@ async fn events() -> zbus::Result<BoxStream<'static, Event>> {
     );
     let mut before = None;
     // One update of UPower changes several of them together.
-    Ok(changes
+    let updates = changes
         .ready_chunks(8)
         .filter_map(move |_| {
             let on_battery = upower.cached_on_battery().ok().flatten();
@@ -499,7 +591,9 @@ async fn events() -> zbus::Result<BoxStream<'static, Event>> {
                 percent: percentage.unwrap_or_default(),
                 sample,
             }))
-        })
+        });
+    Ok(futures::stream::once(futures::future::ready(past))
+        .chain(updates)
         .boxed())
 }
 
@@ -543,11 +637,11 @@ mod tests {
         assert_eq!(widest(590, false), "0h 00m");
         assert_eq!(widest(630, false), "00h 00m");
         assert_eq!(format_left(45), "45m left");
-        assert_eq!(format_left(105), "105m left");
-        assert_eq!(format_left(450), "7h left");
-        assert_eq!(widest(45, true), "000m left");
-        assert_eq!(widest(450, true), "0h left");
-        assert_eq!(widest(660, true), "00h left");
+        assert_eq!(format_left(105), "1h 45m left");
+        assert_eq!(format_left(450), "7h 30m left");
+        assert_eq!(widest(45, true), "0h 00m left");
+        assert_eq!(widest(450, true), "0h 00m left");
+        assert_eq!(widest(660, true), "00h 00m left");
     }
 
     /// Times of frames as measured in the test container.
@@ -723,11 +817,11 @@ mod tests {
         let t = use_(&mut left, SystemTime::now(), &[used(73.0, 2.0); 11]);
         assert_eq!(left.minutes(), None);
         let t = use_(&mut left, t, &[used(73.0, 2.0); 2]);
-        // 70 % of 23.4 Wh at 2 W: 8.2 hours
-        assert_eq!(left.minutes(), Some(8 * 60));
+        // 70 % of 23.4 Wh at 2 W: 8.2 hours, with caution 7.6
+        assert_eq!(left.minutes(), Some(7 * 60 + 40));
         // Little is left: down to where UPower switches off, not to 0 %
         let t = use_(&mut left, t, &[used(13.0, 2.0); 1]);
-        assert_eq!(left.minutes(), Some(75));
+        assert_eq!(left.minutes(), Some(70));
         let t = use_(&mut left, t, &[used(3.1, 2.0); 1]);
         assert_eq!(left.minutes(), Some(5));
         use_(&mut left, t, &[used(2.9, 2.0); 1]);
@@ -744,20 +838,20 @@ mod tests {
             ..used(70.0, 0.4)
         };
         let t = use_(&mut left, t, &[dark; 300]);
-        assert_eq!(left.minutes(), Some(8 * 60));
+        assert_eq!(left.minutes(), Some(7 * 60 + 20));
         // Screen on: the gauge still says what it was before
         let t = use_(&mut left, t, &[used(63.0, 0.4), used(63.0, 0.9)]);
-        assert_eq!(left.minutes(), Some(7 * 60));
+        assert_eq!(left.minutes(), Some(6 * 60 + 30));
         // Eight hours of sleep, no sample at all: the right time with the first one
         let t = t + Duration::from_secs(8 * 3600);
         let t = use_(&mut left, t, &[used(53.0, 0.1), used(53.0, 0.5)]);
-        assert_eq!(left.minutes(), Some(6 * 60));
+        assert_eq!(left.minutes(), Some(5 * 60 + 30));
         // Charger in: nothing. Out again: at once
         use_(&mut left, t, &[sample(60.0, 4.0)]);
         assert_eq!(left.minutes(), None);
         let t = use_(&mut left, t, &[sample(73.0, 4.0); 99]);
         use_(&mut left, t, &[used(73.0, 3.9)]);
-        assert_eq!(left.minutes(), Some(8 * 60));
+        assert_eq!(left.minutes(), Some(7 * 60 + 40));
     }
 
     #[test]
@@ -772,8 +866,52 @@ mod tests {
             t = use_(&mut left, t, &[s]);
             numbers.extend(left.minutes());
         }
-        // One hour passes in steps of half an hour
+        // One hour passes in steps of ten minutes, and it only falls,
         let changes = numbers.windows(2).filter(|w| w[0] != w[1]).count();
-        assert!(changes <= 5, "{numbers:?}");
+        assert!((4..=12).contains(&changes), "{numbers:?}");
+        // after the first minutes, when little is known
+        assert!(numbers[10..].windows(2).all(|w| w[1] <= w[0]), "{numbers:?}");
+    }
+
+    #[test]
+    fn other_use_shows_within_minutes() {
+        let mut left = Left::default();
+        let t = use_(&mut left, SystemTime::now(), &[used(73.0, 2.5); 240]);
+        assert_eq!(left.minutes(), Some(6 * 60));
+        // One short peak is no other use
+        let t = use_(&mut left, t, &[used(73.0, 7.0)]);
+        assert_eq!(left.minutes(), Some(6 * 60));
+        // A game: 3 hours are really left, after a quarter of an hour the time is near that
+        let t = use_(&mut left, t, &[used(73.0, 5.0); 30]);
+        let game = left.minutes().unwrap();
+        assert!((170..=220).contains(&game), "{game}");
+        // And back
+        use_(&mut left, t, &[used(73.0, 2.5); 60]);
+        let film = left.minutes().unwrap();
+        assert!((310..=370).contains(&film), "{film}");
+    }
+
+    #[test]
+    fn history_gives_the_time_at_once() {
+        let t = SystemTime::now();
+        let record = |i: u64, discharging, rate| Record {
+            time: t + Duration::from_secs(30 * i),
+            discharging,
+            rate,
+        };
+        let mut records: Vec<_> = (0..20).map(|i| record(i, true, 2.0)).collect();
+        // Sleep and a charge
+        records.extend((20..60).map(|i| record(i, true, 0.1)));
+        records.extend((60..90).map(|i| record(i, false, 5.0)));
+        let mut left = Left::default();
+        left.history(&records);
+        assert_eq!(left.minutes(), None);
+        left.add(t + Duration::from_secs(3000), used(73.0, 0.3));
+        assert_eq!(left.minutes(), Some(7 * 60 + 40));
+        // Nothing written down yet
+        let mut left = Left::default();
+        left.history(&[]);
+        left.add(t, used(73.0, 2.0));
+        assert_eq!(left.minutes(), None);
     }
 }

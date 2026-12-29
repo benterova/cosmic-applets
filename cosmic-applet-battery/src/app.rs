@@ -443,6 +443,7 @@ impl cosmic::Application for CosmicBatteryApplet {
                 self.no_battery = true;
                 self.swap.stop();
             }
+            Message::Battery(charge::Event::History(records)) => self.left.history(&records),
             Message::Battery(charge::Event::Update {
                 on_battery,
                 percent,
